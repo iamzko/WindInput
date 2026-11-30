@@ -4,6 +4,7 @@
 #include "ExtProtocol.h"
 #include "GnomeCaret.h"
 #include "GnomeCaretGeom.h"
+#include "HyprlandOrigin.h"
 #include "Menu.h"
 #include "ServiceLauncher.h"
 #include "SettingsLauncher.h"
@@ -29,6 +30,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <tuple>
 #include <unistd.h>
 
@@ -56,6 +58,24 @@ uint64_t nowMs()
     return uint64_t(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
+namespace
+{
+/// 最近一次拿到的活动窗口几何。焦点换宿主后它属于旧窗口，必须作废（见 forgetHyprlandOrigin），
+/// 否则切窗口后第一个字会把候选窗摆到上一个窗口的位置。
+WindowRect hyprLastGood;
+uint64_t hyprLastGoodAtMs = 0;
+uint64_t hyprLastQueryAtMs = 0;
+const fcitx::InputContext* hyprLastIc = nullptr;
+} // namespace
+
+/// 焦点切换后调用：旧几何不能沿用，下一帧必须重查。
+void forgetHyprlandOrigin()
+{
+    hyprLastGood = WindowRect{};
+    hyprLastGoodAtMs = 0;
+    hyprLastQueryAtMs = 0;
+}
+
 #ifdef WIND_HAVE_WAYLAND
 /// Fcitx5 `InputContext::display()`：`wayland:<socket>` 与 `x11:<name>`（如 `x11::0`）。
 /// XWayland 上的 dbus 客户端落在 `x11:` 组，报的已是根窗口物理像素，不能再走 GNOME 折算。
@@ -63,6 +83,14 @@ bool icOnWaylandDisplay(const fcitx::InputContext* ic)
 {
     const std::string d = ic->display();
     return d.size() >= 8 && d.compare(0, 8, "wayland:") == 0;
+}
+
+/// Hyprland 下 WaylandPanel 的 layer 面板不映射（候选窗整窗不出现），X11Panel 用我们
+/// 自己算的窗口原点、已在双屏验证正确，故 Hyprland 统一走 X11Panel。见 §7.14。
+bool isHyprlandSession()
+{
+    const char* sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    return sig && *sig;
 }
 
 /// GNOME Wayland、且 Wayland 面板不接管该 IC：dbus / ibus / fcitx4 的候选仍走 X11 面板，
@@ -194,6 +222,46 @@ std::tuple<int, int, int> resolveAbsoluteWaylandCaret(const fcitx::InputContext*
     WIND_DEBUG() << "window-abs fe=" << ic->frontend() << " (" << r.left() << "," << r.top()
                  << ") sf=" << sf << " → (" << out.x << "," << out.y << ")";
     return {out.x, out.y, out.h};
+}
+
+/// Hyprland：Gecko 等前端报的是窗口内坐标，而合成器不给窗口原点（无 GNOME 扩展、无 kdeglobals）。
+/// 返回活动 toplevel 的几何，供调用方补原点——是否该补由 `caretBeforeWindowOrigin` 判定
+/// （见 HyprlandOrigin.h）：Ozone 系客户端本来就报全局坐标，不会被误加一遍原点。
+std::optional<WindowRect> hyprlandActiveWindow(const fcitx::InputContext* ic)
+{
+    // 注意 HYPRLAND_INSTANCE_SIGNATURE 可能是空串（systemd 环境常如此），
+    // 只判 getenv 非空会把 socket 拼成 .../hypr//.socket.sock 而静默全失败。
+    // 也不要求 icOnWaylandDisplay：GTK 的 dbus 前端（Firefox）display 为空，但同样报窗口内坐标。
+    const char* sig = std::getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    if (!ic || !sig || !*sig) {
+        return std::nullopt;
+    }
+    // 换 IC 时旧几何属于上一个窗口，必须重查——沿用上次结果正是「候选窗摆到上一个窗口」的
+    // 成因。查询偶尔失败（实测约 4%，最慢约 6ms），只在同一 IC 内沿用极短的 300ms 兜底。
+    const uint64_t now = nowMs();
+    const bool icChanged = ic != hyprLastIc;
+    if (icChanged) {
+        hyprLastIc = ic;
+        hyprLastQueryAtMs = 0;
+    }
+    if (icChanged || now - hyprLastQueryAtMs >= 50) {
+        hyprLastQueryAtMs = now;
+        WindowRect q = queryHyprActiveWindow(8);
+        if (!q.valid) {
+            q = queryHyprActiveWindow(8); // 一次重试：Hyprland 事件环忙时首个请求会超时
+        }
+        if (q.valid) {
+            hyprLastGood = q;
+            hyprLastGoodAtMs = now;
+        }
+    }
+    // 换 IC 的当帧只认本帧查到的几何；查不到就丢帧，宁可不摆位也不摆到旧窗口。
+    const uint64_t ttl = icChanged ? 0 : 300;
+    if (!hyprLastGood.valid || now - hyprLastGoodAtMs > ttl) {
+        WIND_DEBUG() << "hyprland skip: no window";
+        return std::nullopt;
+    }
+    return hyprLastGood;
 }
 #endif
 
@@ -738,7 +806,15 @@ HostOutput WindEngine::hostOutput(fcitx::InputContext* ic)
         } else
 #endif
         {
-            at = std::make_pair(caret.left(), caret.top());
+#ifdef WIND_HAVE_WAYLAND
+            if (const auto win = hyprlandActiveWindow(ic);
+                win && caretBeforeWindowOrigin(caret.left(), caret.top(), *win)) {
+                at = std::make_pair(win->x + caret.left(), win->y + caret.top());
+            } else
+#endif
+            {
+                at = std::make_pair(caret.left(), caret.top());
+            }
         }
     } else {
         at = panel_->pointerPosition();
@@ -775,6 +851,10 @@ void WindEngine::sendCaretUpdate(fcitx::InputContext* ic)
     if (r.height() <= 0 && r.width() <= 0 && r.left() == 0 && r.top() == 0) {
         return; // 宿主没报过光标位置：宁可不报，也别把候选窗钉到屏幕左上角
     }
+    // 宿主动态切换前端时偶发脏矩形（实测过 -158593）：丢掉比把候选窗甩到屏外好。
+    if (r.left() < -10000 || r.top() < -10000 || r.left() > 100000 || r.top() > 100000) {
+        return;
+    }
 #ifdef WIND_HAVE_WAYLAND
     // GNOME Wayland：相对 → 扩展加窗口原点；绝对 → 只缩放。见 §7.10。
     const double outScale = wlPanel_ ? wlPanel_->scale() : panel_->hostScale();
@@ -792,6 +872,24 @@ void WindEngine::sendCaretUpdate(fcitx::InputContext* ic)
     // X11 客户端报的是根窗口坐标（物理像素、左上原点、y 向下），正是 wire 坐标系。
     // y 取行顶、height 取行高（对位 Swift `CaretCoords.caretRectToWire`）。
     int h = r.height() > 0 ? r.height() : 16;
+#ifdef WIND_HAVE_WAYLAND
+    if (const auto win = hyprlandActiveWindow(ic)) {
+        if (caretBeforeWindowOrigin(r.left(), r.top(), *win)) {
+            WIND_INFO() << "hyprland origin +(" << win->x << "," << win->y << ") in=("
+                        << r.left() << "," << r.top() << ")";
+            sendAndDrain(encodeCaretUpdateFrame(win->x + r.left(), win->y + r.top(), h));
+            return;
+        }
+        WIND_DEBUG() << "hyprland passthrough in=(" << r.left() << "," << r.top() << ") win=("
+                     << win->x << "," << win->y << ")";
+    } else if (const char* sig = std::getenv("HYPRLAND_INSTANCE_SIGNATURE");
+               sig && *sig && icOnWaylandDisplay(ic)) {
+        // 有 Hyprland 但拿不到窗口几何：沿用上一帧，别把窗口内坐标当全局发出去
+        // （那会让候选窗落到另一块屏上，用户看到的是「候选框不出现」）。
+        WIND_DEBUG() << "hyprland drop in=(" << r.left() << "," << r.top() << ")";
+        return;
+    }
+#endif
     sendAndDrain(encodeCaretUpdateFrame(r.left(), r.top(), h));
 }
 
@@ -968,6 +1066,8 @@ void WindEngine::activate(const fcitx::InputMethodEntry&, fcitx::InputContextEve
         }
     }
     currentIC_ = ic->watch();
+    // 换了宿主窗口：上一个窗口的几何不能再沿用，否则切窗口后第一个字会摆到旧窗口的位置。
+    forgetHyprlandOrigin();
     // 状态区入口：InputMethod 组在切换输入法时由 Fcitx5 自己清空，每次激活挂一次。
     ic->statusArea().addAction(fcitx::StatusGroup::InputMethod, &settingsAction_);
     ic->statusArea().addAction(fcitx::StatusGroup::InputMethod, &menuAction_);
@@ -1017,6 +1117,9 @@ void WindEngine::deactivate(const fcitx::InputMethodEntry&, fcitx::InputContextE
     // 失焦 / 切走输入法：菜单随之收起（服务端也会在 FocusLost 上关，但它有 250ms 的「刚打开」
     // 守卫；本端这条无条件，且先于 FocusLost 报，服务端据此复位）。
     panel_->closeMenu("focus_out");
+    // 候选窗本端直接收掉，不等服务端回 hide：服务端对 FocusLost 有守卫，且新宿主若迟迟不上报
+    // caret，候选窗会停在旧窗口位置一直亮着。
+    hideCandidate();
     // 失焦即清干净：残留的预编辑要从宿主里抹掉（待定标点转为提交），否则切回来时旧编码还挂着。
     if (router_.hasComposition()) {
         ICSink sink(ic);
@@ -1359,7 +1462,9 @@ void WindEngine::onRenderFrame(const HostRenderFramePayload& p)
     }
 #ifdef WIND_HAVE_WAYLAND
     // Wayland 原生应用：cursorRect 是窗口相对坐标，没法自己摆；交给合成器按 popup surface 摆位。
-    if (wlPanel_ && wlPanel_->handles(focusedIC())) {
+    // Hyprland 例外：layer 面板不映射，候选窗会整窗不出现，改走 X11 面板（坐标由 §7.14 的
+    // 窗口原点补齐）。
+    if (wlPanel_ && wlPanel_->handles(focusedIC()) && !isHyprlandSession()) {
         panel_->hide();
         wlPanel_->show(focusedIC(), f);
         return;
