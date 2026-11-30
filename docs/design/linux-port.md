@@ -452,6 +452,24 @@ DBus 客户端能直接断言 `ForwardKey` 序列；代价是只作用于当前�
    裁（§5b），自动隐藏淡出的整窗透明度乘进了像素，假隐藏那帧处处 alpha≈1，裁出来是空的——窗口既看不见
    也收不到指针（X 的输入区不能超出外形），移回原位唤不回来，只能等状态变化重新出现。有合成器（ARGB）
    时外形不裁、面板整个矩形都收指针，正常。
+14. **Hyprland 下 Gecko 系前端报窗口内坐标，合成器不给窗口原点**：Hyprland 上候选窗是 addon 自摆的
+   toplevel（`class=WindInput`、`title=WindInput wind-candidate`），不走合成器摆位，坐标只能靠前端
+   报的 `cursorRect`。GNOME 有 Shell 扩展、KDE 有 kdeglobals 可补窗口原点，Hyprland 两者都没有，
+   于是 Gecko（Firefox / Zen / Floorp）报的窗口内坐标被原样下发，候选窗把「窗口内 x」当全局 x 摆，
+   窗口不在原点时整体偏一个窗口 x。
+   **做法**（`HyprlandOrigin`，在 `src/core`，不依赖 fcitx5，单测直接覆盖）：有
+   `HYPRLAND_INSTANCE_SIGNATURE` 且输入上下文在 wayland 显示组时，经
+   `$XDG_RUNTIME_DIR/hypr/<签名>/.socket.sock` 发 `j/activewindow` 取活动 toplevel 的 `at`，查询按
+   50ms 节流，阻断时可用 30s 内的上一次结果兜底（查询失败约 4%，退回「窗口内坐标当全局」就是
+   整块候选窗落到另一块屏）；只在 `cursorRect` 落在窗口左上之前（`caretBeforeWindowOrigin`）时叠加
+   ——全局坐标不可能出现在那里，而 Chromium 系 Ozone 报的正是全局坐标、必然落在 `at+size` 内，
+   不会被误加一遍原点。拿不到窗口几何时这一帧不发、沿用上一帧位置，也不退化成错误坐标（切换
+   输入法或切应用的瞬间最容易踩到，表现为「第一次打字符选框不出现」）。`cursorRect` 出现脏值
+   （负几十万，前端切换瞬间偶发）直接丢弃。X11 / XWayland 应用走根坐标直通，不介入。窗口恰在
+   原点时两支等价。
+   **实测**：Hyprland 0.53.3，eDP-2 1920×1080 与 HDMI-A-1 2560×1440 并排，Firefox 在右屏时同一次
+   组字内候选窗 x 在 774 与 2694 之间来回跳，差值恒 1920（= 内屏宽度）；挪到内屏即正常。
+   Chromium / Yandex / XWayland Firefox 不受影响。多显示器上下排列（y 偏移非零）与分数缩放未实测。
 
 ## 8. 安装包：只装 deb 就能用（不再有 `windinput-setup`）
 
