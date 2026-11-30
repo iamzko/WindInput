@@ -479,9 +479,11 @@ bool X11CandidatePanel::show(const SharedFrame& f, int32_t x, int32_t y, bool ab
                              std::optional<std::pair<int32_t, int32_t>> content)
 {
     if (f.width == 0 || f.height == 0 || f.bgra.empty() || !ensureConnection()) {
+        WIND_INFO() << "show cand 放弃: 帧为空或连不上 X";
         return false;
     }
     if (!ensureWindow(cand_, hasCompositor())) {
+        WIND_INFO() << "show cand 放弃: 建窗失败";
         return false;
     }
     if (bitsPerPixel(conn_, cand_.depth) != 32) {
