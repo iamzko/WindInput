@@ -467,6 +467,15 @@ DBus 客户端能直接断言 `ForwardKey` 序列；代价是只作用于当前�
    输入法或切应用的瞬间最容易踩到，表现为「第一次打字符选框不出现」）。`cursorRect` 出现脏值
    （负几十万，前端切换瞬间偶发）直接丢弃。X11 / XWayland 应用走根坐标直通，不介入。窗口恰在
    原点时两支等价。
+   切窗口瞬间 `j/activewindow` 会先返回旧窗口：若照旧补原点，新 IC 的全局坐标会被平移成屏外
+   坐标（实测 workbuddy 报 2340 + 旧窗口 firefox 的 3208 = 5548，屏幕右界 4480）。故同时校验
+   窗口 `class` 与 IC `program` 是同一应用（去非字母数字、小写后公共前缀 ≥4，命名不一致的
+   `pi-bot-bin` / `pibot-desktop` 也认得出；判不出按不匹配处理），换 IC 时清空几何缓存。
+   **`XDG_CURRENT_DESKTOP` 的坑**：Hyprland 用户常把它设成 `Hyprland:GNOME`（Chromium 靠它选
+   Ozone 平台），而 `xdgCurrentDesktopIsGnome()` 只看是否含 GNOME，会把 dbus 前端（Firefox 的
+   `cursorRect` 来自 v2 通道、`display=wayland:`）误判成 GNOME，走进扩展折光标分支后直接返回——
+   窗口原点逻辑永远执行不到，表现为「整条 Hyprland 分支像没生效」。故 `isGnomeX11PanelFrontend()`
+   首行对 Hyprland 直接返回 false。
    **实测**：Hyprland 0.53.3，eDP-2 1920×1080 与 HDMI-A-1 2560×1440 并排，Firefox 在右屏时同一次
    组字内候选窗 x 在 774 与 2694 之间来回跳，差值恒 1920（= 内屏宽度）；挪到内屏即正常。
    Chromium / Yandex / XWayland Firefox 不受影响。多显示器上下排列（y 偏移非零）与分数缩放未实测。
