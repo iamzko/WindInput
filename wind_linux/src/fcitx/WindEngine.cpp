@@ -26,6 +26,7 @@
 #include <fcitx/userinterface.h>
 #include <fcitx/userinterfacemanager.h>
 
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -98,6 +99,12 @@ bool isHyprlandSession()
 /// 与 `x11:` 显示组（含 XWayland 应用）保持根坐标直通。见 §7.10。
 bool isGnomeX11PanelFrontend(const fcitx::InputContext* ic, const WaylandCandidatePanel* wl)
 {
+    // Hyprland 上 XDG_CURRENT_DESKTOP 常被设成 "Hyprland:GNOME"（Chromium 靠它选
+    // Ozone 平台），若照字面认 GNOME 就会走扩展折光标、拿不到窗口原点。Hyprland 走
+    // 自己的窗口原点（§7.14），这条早退必须放在最前。
+    if (isHyprlandSession()) {
+        return false;
+    }
     if (!wl || !ic || wl->handles(ic)) {
         return false;
     }
@@ -227,6 +234,32 @@ std::tuple<int, int, int> resolveAbsoluteWaylandCaret(const fcitx::InputContext*
 /// Hyprland：Gecko 等前端报的是窗口内坐标，而合成器不给窗口原点（无 GNOME 扩展、无 kdeglobals）。
 /// 返回活动 toplevel 的几何，供调用方补原点——是否该补由 `caretBeforeWindowOrigin` 判定
 /// （见 HyprlandOrigin.h）：Ozone 系客户端本来就报全局坐标，不会被误加一遍原点。
+/// IC 的 program 与 Hyprland 窗口 class 是否同一应用。切窗口瞬间 `j/activewindow` 会先返回
+/// 旧窗口：不校验就会拿旧窗口原点平移新 IC 的全局坐标（候选窗被推到屏幕外，表现为「消失」）。
+/// 两者命名不一定一致（`pi-bot-bin` vs `pibot-desktop`），比规范化后的公共前缀；判不出按
+/// 不匹配处理——dbus 前端退回原值、Wayland 原生丢帧，都好过用错窗口原点。
+static bool icMatchesWindow(const fcitx::InputContext* ic, const WindowRect& win)
+{
+    if (!ic)
+        return false;
+    auto norm = [](const std::string& s) {
+        std::string out;
+        for (unsigned char c : s)
+            if (std::isalnum(c))
+                out += char(std::tolower(c));
+        return out;
+    };
+    const std::string a = norm(ic->program());
+    const std::string b = norm(win.cls);
+    if (a.empty() || b.empty())
+        return false;
+    const std::size_t n = std::min(a.size(), b.size());
+    std::size_t common = 0;
+    while (common < n && a[common] == b[common])
+        ++common;
+    return common >= 4;
+}
+
 std::optional<WindowRect> hyprlandActiveWindow(const fcitx::InputContext* ic)
 {
     // 注意 HYPRLAND_INSTANCE_SIGNATURE 可能是空串（systemd 环境常如此），
@@ -243,12 +276,17 @@ std::optional<WindowRect> hyprlandActiveWindow(const fcitx::InputContext* ic)
     if (icChanged) {
         hyprLastIc = ic;
         hyprLastQueryAtMs = 0;
+        hyprLastGood = {}; // 上一个窗口的几何不能带到新 IC
     }
     if (icChanged || now - hyprLastQueryAtMs >= 50) {
         hyprLastQueryAtMs = now;
         WindowRect q = queryHyprActiveWindow(8);
         if (!q.valid) {
             q = queryHyprActiveWindow(8); // 一次重试：Hyprland 事件环忙时首个请求会超时
+        }
+        if (q.valid && !icMatchesWindow(ic, q)) {
+            WIND_DEBUG() << "hyprland mismatch: program=" << ic->program() << " window=" << q.cls;
+            q.valid = false;
         }
         if (q.valid) {
             hyprLastGood = q;

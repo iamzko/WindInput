@@ -17,6 +17,9 @@ struct WindowRect {
     int w = 0;
     int h = 0;
     bool valid = false;
+    /// `j/activewindow` 的 `class`，用来确认这个窗口与上报 caret 的 IC 是同一个应用；
+    /// 切窗口瞬间它会先返回旧窗口，不校验就会按旧窗口原点平移（候选窗飞出屏幕）。
+    std::string cls;
 };
 
 /// `$XDG_RUNTIME_DIR/hypr/<signature>/.socket.sock`。任一环境变量缺失返回空串。

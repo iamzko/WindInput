@@ -101,6 +101,21 @@ WindowRect parseHyprActiveWindow(const std::string& json)
     win.y = y;
     win.w = w;
     win.h = h;
+    // class 用于确认窗口与上报 caret 的 IC 是同一个应用；取不到就留空，调用方按不匹配处理。
+    // 注意 Hyprland 的 JSON 是 `"class": "xxx"`（冒号后有空格），不能直接找 `"class":"`。
+    if (const auto key = json.find("\"class\""); key != std::string::npos)
+    {
+        if (const auto colon = json.find(':', key); colon != std::string::npos)
+        {
+            if (const auto begin = json.find('"', colon); begin != std::string::npos)
+            {
+                if (const auto end = json.find('"', begin + 1); end != std::string::npos)
+                {
+                    win.cls = json.substr(begin + 1, end - begin - 1);
+                }
+            }
+        }
+    }
     win.valid = true;
     return win;
 }
